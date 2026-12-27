@@ -64,8 +64,22 @@
       margin-bottom: 14px; box-shadow: 0 20px 40px rgba(0,0,0,0.35);
     }
 
+    .mode-switch {
+      display: flex; background: rgba(0,0,0,0.35); padding: 4px; border-radius: 14px;
+      border: 1px solid var(--border); margin-bottom: 14px;
+    }
+    .mode-btn {
+      flex: 1; padding: 10px; border: none; border-radius: 10px; background: transparent;
+      color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer;
+      transition: all 0.25s ease;
+    }
+    .mode-btn.active {
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      color: #042f2e; font-weight: 700;
+    }
+
     .dropzone {
-      display: block; width: 100%; padding: 26px 16px; text-align: center;
+      display: block; width: 100%; padding: 24px 16px; text-align: center;
       border-radius: 16px; border: 1.5px dashed rgba(255,255,255,0.2);
       background: rgba(255,255,255,0.02); cursor: pointer; transition: all 0.2s;
     }
@@ -118,7 +132,7 @@
       height: 100%; width: 0%; border-radius: 999px;
       background: linear-gradient(90deg, var(--accent), var(--accent2), var(--accent));
       background-size: 200% 100%; animation: shimmer 2s linear infinite;
-      transition: width 0.5s ease;
+      transition: width 0.35s ease;
     }
     @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 
@@ -158,6 +172,11 @@
     </header>
 
     <section class="card">
+      <div class="mode-switch">
+        <button class="mode-btn active" data-mode="fast" type="button">⚡ Degdeg</button>
+        <button class="mode-btn" data-mode="pro" type="button">💎 Tayo Sare</button>
+      </div>
+
       <label class="dropzone" for="fileInput">
         <input type="file" id="fileInput" accept="video/*,audio/*" />
         <div class="drop-icon">🎵</div>
@@ -194,6 +213,13 @@
     ort.env.wasm.proxy = false;
     ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.29.0/dist/';
 
+    const MODELS = {
+      fast: 'UVR_MDXNET_KARA_2',
+      pro: 'UVR-MDX-NET-Voc_FT'
+    };
+    let selectedMode = 'fast';
+
+    const modeBtns = document.querySelectorAll('.mode-btn');
     const fileInput = document.getElementById('fileInput');
     const fileNameEl = document.getElementById('fileName');
     const runBtn = document.getElementById('runBtn');
@@ -203,6 +229,14 @@
     const barFill = document.getElementById('barFill');
     const resultsEl = document.getElementById('results');
     const toast = document.getElementById('toast');
+
+    modeBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        modeBtns.forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        selectedMode = btn.dataset.mode;
+      });
+    });
 
     function showToast(msg) {
       toast.textContent = msg;
@@ -224,10 +258,8 @@
       }
     });
 
-    function audioBufferToWavBlob(audioBuffer) {
-      const numChannels = Math.min(audioBuffer.numberOfChannels, 2);
-      const sampleRate = audioBuffer.sampleRate;
-      const length = audioBuffer.length;
+    function channelsToWavBlob(channels, length, sampleRate) {
+      const numChannels = channels.length;
       const blockAlign = numChannels * 2;
       const dataSize = length * blockAlign;
       const buffer = new ArrayBuffer(44 + dataSize);
@@ -248,7 +280,6 @@
       writeStr(36, 'data');
       view.setUint32(40, dataSize, true);
 
-      const channels = Array.from({ length: numChannels }, (_, c) => audioBuffer.getChannelData(c));
       let offset = 44;
       for (let i = 0; i < length; i++) {
         for (let c = 0; c < numChannels; c++) {
@@ -260,26 +291,23 @@
       return new Blob([buffer], { type: 'audio/wav' });
     }
 
-    async function prepareUrl(file) {
-      const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|m4v|webm)$/i.test(file.name);
-      if (!isVideo) return URL.createObjectURL(file);
-
-      setProgress(10, 'Codka ayaan ka soo saaraynaa muuqaalkaaga... 🎬');
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx();
-      try {
-        let ab = await file.arrayBuffer();
-        let decoded = await ctx.decodeAudioData(ab);
-        ab = null;
-        const wavBlob = audioBufferToWavBlob(decoded);
-        decoded = null;
-        return URL.createObjectURL(wavBlob);
-      } finally {
-        await ctx.close();
+    function concatBuffers(audioBuffers) {
+      const numCh = audioBuffers[0].numberOfChannels;
+      const sr = audioBuffers[0].sampleRate;
+      const totalLen = audioBuffers.reduce((acc, b) => acc + b.length, 0);
+      const merged = Array.from({ length: numCh }, () => new Float32Array(totalLen));
+      let pos = 0;
+      for (const b of audioBuffers) {
+        for (let c = 0; c < numCh; c++) {
+          merged[c].set(b.getChannelData(c), pos);
+        }
+        pos += b.length;
       }
+      return channelsToWavBlob(merged, totalLen, sr);
     }
 
     let separator = null;
+    let loadedModelName = null;
 
     runBtn.addEventListener('click', async () => {
       const file = fileInput.files?.[0];
@@ -290,71 +318,108 @@
 
       runBtn.disabled = true;
       resultsEl.innerHTML = '';
-      let inputUrl = null;
-      let timer = null;
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      let loadTimer = null;
 
       try {
-        inputUrl = await prepareUrl(file);
+        setProgress(6, 'Codka ayaan ka soo saaraynaa faylkaaga... 🎬');
+        let ab = await file.arrayBuffer();
+        const decoded = await ctx.decodeAudioData(ab);
+        ab = null;
 
-        if (!separator) {
-          let pct = 15;
+        const modelName = MODELS[selectedMode];
+        if (!separator || loadedModelName !== modelName) {
+          let pct = 12;
           setProgress(pct, 'Diyaarinaynaa adeeggaaga gaarka ah... ✨');
-          timer = setInterval(() => {
-            pct = Math.min(48, pct + 3);
-            const msg = pct < 30
-              ? 'Diyaarinaynaa adeeggaaga gaarka ah... ✨'
-              : 'Wax yar sug, way soo dhowdahay... 🎵';
-            setProgress(pct, msg);
-          }, 1200);
+          loadTimer = setInterval(() => {
+            pct = Math.min(34, pct + 3);
+            setProgress(pct, 'Wax yar sug, way soo dhowdahay... 🎵');
+          }, 900);
 
-          separator = createSeparator('UVR-MDX-NET-Voc_FT', {
-            mdx: { executionProviders: ['wasm'] }
+          separator = createSeparator(modelName, {
+            mdx: { overlap: 0.1, executionProviders: ['wasm'] }
           });
           await separator.loadModel();
-          clearInterval(timer);
+          clearInterval(loadTimer);
+          loadedModelName = modelName;
         }
 
-        let workPct = 52;
-        const sweetSteps = [
-          'Waxaan kala saaraynaa codka iyo muusigga... 🎧',
-          'Waxaan saaraynaa dhawaaqyada dheeraadka ah... ✨',
-          'Codkaaga waa la qurxinayaa, sug wax yar... 🌟',
-          'Ku dhowaad diyaar, mahadsanid sugitaankaaga 💛'
-        ];
-        let idx = 0;
-        setProgress(workPct, sweetSteps[0]);
-        timer = setInterval(() => {
-          workPct = Math.min(94, workPct + 3);
-          idx = Math.min(sweetSteps.length - 1, Math.floor((workPct - 50) / 12));
-          setProgress(workPct, sweetSteps[idx]);
-        }, 2500);
+        // U jarjar qaybo 10 ilbiriqsi ah si bar-ku u socdo oo uusan taleefanku u istaagin
+        const sr = decoded.sampleRate;
+        const numCh = Math.min(decoded.numberOfChannels, 2);
+        const rawCh = Array.from({ length: numCh }, (_, c) => decoded.getChannelData(c));
+        const chunkLen = Math.floor(10 * sr);
+        const totalChunks = Math.ceil(decoded.length / chunkLen);
 
-        const stemUrls = await separator.separate(inputUrl);
-        clearInterval(timer);
+        const stem0Parts = [];
+        const stem1Parts = [];
+
+        for (let i = 0; i < totalChunks; i++) {
+          const start = i * chunkLen;
+          const end = Math.min(decoded.length, start + chunkLen);
+          const len = end - start;
+          const sliceCh = rawCh.map(ch => ch.subarray(start, end));
+
+          const basePct = 36 + ((i / totalChunks) * 58);
+          setProgress(basePct, `Nadiifinaynaa qaybta ${i + 1} / ${totalChunks}... 🎧`);
+          await new Promise(r => setTimeout(r, 40));
+
+          const chunkWav = channelsToWavBlob(sliceCh, len, sr);
+          const chunkUrl = URL.createObjectURL(chunkWav);
+          const stemUrls = await separator.separate(chunkUrl);
+          URL.revokeObjectURL(chunkUrl);
+
+          const [ab0, ab1] = await Promise.all([
+            fetch(stemUrls[0]).then(r => r.arrayBuffer()),
+            fetch(stemUrls[1]).then(r => r.arrayBuffer())
+          ]);
+          URL.revokeObjectURL(stemUrls[0]);
+          URL.revokeObjectURL(stemUrls[1]);
+
+          stem0Parts.push(await ctx.decodeAudioData(ab0));
+          stem1Parts.push(await ctx.decodeAudioData(ab1));
+        }
+
+        setProgress(97, 'Isku xiraynaa codkaagii nadiifka ahaa... 🌟');
+        const wav0 = concatBuffers(stem0Parts);
+        const wav1 = concatBuffers(stem1Parts);
+        const url0 = URL.createObjectURL(wav0);
+        const url1 = URL.createObjectURL(wav1);
+
+        // KARA_2: stem 0 = Music, stem 1 = Vocals | Voc_FT: stem 0 = Vocals, stem 1 = Music
+        const ordered = selectedMode === 'fast'
+          ? [
+              { title: '🎙️ Codka Nadiifka ah', url: url1, suffix: 'cod_nadiif' },
+              { title: '🎵 Muusigga', url: url0, suffix: 'muusig' }
+            ]
+          : [
+              { title: '🎙️ Codka Nadiifka ah', url: url0, suffix: 'cod_nadiif' },
+              { title: '🎵 Muusigga', url: url1, suffix: 'muusig' }
+            ];
 
         setProgress(100, 'Hawshu si qurux badan bay u dhammaatay! 🎉');
         showToast('Codkaagii waa diyaar! 🎉');
 
         const baseName = file.name.replace(/\.[^.]+$/, '') || 'codka';
-        const labels = ['🎙️ Codka Nadiifka ah (Qaybta 1)', '🎵 Muusigga / Qaybta 2'];
-
-        stemUrls.forEach((url, i) => {
+        ordered.forEach((item) => {
           const card = document.createElement('div');
           card.className = 'stem-card';
           card.innerHTML = `
-            <div class="stem-title">${labels[i] || 'Qaybta #' + (i + 1)}</div>
-            <audio controls src="${url}"></audio>
-            <a class="dl-btn" href="${url}" download="${baseName}_nadiif_${i + 1}.wav">⬇️ Kaydi Codkan</a>
+            <div class="stem-title">${item.title}</div>
+            <audio controls src="${item.url}"></audio>
+            <a class="dl-btn" href="${item.url}" download="${baseName}_${item.suffix}.wav">⬇️ Kaydi Codkan</a>
           `;
           resultsEl.appendChild(card);
         });
       } catch (err) {
-        clearInterval(timer);
+        clearInterval(loadTimer);
         console.error(err);
         progressBox.classList.remove('show');
         showToast('Cilad yar baa dhacday, mar kale isku day 🙏');
       } finally {
-        if (inputUrl) URL.revokeObjectURL(inputUrl);
+        await ctx.close();
         runBtn.disabled = false;
       }
     });
